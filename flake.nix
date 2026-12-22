@@ -2,12 +2,15 @@
   description = "Flox webapp, API, inference, simulator and Celery services";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/ff8c1669a92f2e940794464130164ea73ed8c9a6";
+  inputs.bun2nix.url = "github:nix-community/bun2nix/0f2a1f0b6f42cebe3b149bf62d38754c5e0e9729";
+  inputs.bun2nix.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
-    { nixpkgs, ... }:
+    { nixpkgs, bun2nix, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      b2n = bun2nix.packages.${system}.default;
       inherit (pkgs.lib) fileset;
       source =
         paths:
@@ -76,35 +79,15 @@
           command = "-m celery -A worker.worker:app ${role} --loglevel=info";
         };
 
-      manifests = source (
-        [
-          ./bun.lock
-          ./package.json
-        ]
-        ++
-          map (workspace: ./. + "/${workspace}/package.json")
-            (builtins.fromJSON (builtins.readFile ./package.json)).workspaces
-      );
-      webDeps =
-        pkgs.runCommand "flox-web-dependencies"
-          {
-            nativeBuildInputs = [
-              pkgs.bun
-              pkgs.cacert
-            ];
-            outputHashMode = "recursive";
-            outputHash = "sha256-Co67AcgyBbLoPlHBpEBOX1oseDuEYQugNaenM3r+/hM=";
-          }
-          ''
-            export HOME="$TMPDIR"
-            cp -r ${manifests} "$out"
-            chmod -R u+w "$out"
-            cd "$out"
-            bun install --frozen-lockfile --ignore-scripts --linker=hoisted --backend=copyfile
-          '';
+      manifests =
+        map (workspace: ./. + "/${workspace}/package.json")
+          (builtins.fromJSON (builtins.readFile ./package.json)).workspaces;
       web = source (
         with fileset;
-        [
+        manifests
+        ++ [
+          ./bun.lock
+          ./package.json
           ./apps/webapp/index.html
           ./apps/webapp/postcss.config.js
           ./apps/webapp/tailwind.config.ts
@@ -128,6 +111,7 @@
     {
       formatter.${system} = pkgs.nixfmt-tree;
       packages.${system} = {
+        bun2nix = b2n;
         backend = service {
           name = "backend";
           dependencies =
@@ -183,20 +167,40 @@
         worker = celeryService "worker" "worker";
         classifier = celeryService "classifier" "beat";
 
-        webapp =
-          pkgs.runCommand "flox-webapp"
-            {
-              nativeBuildInputs = [ pkgs.nodejs ];
-              VITE_BACKEND_URL = "https://api.flox.danielkumlin.com";
-            }
-            ''
-              cp -r ${webDeps} workspace
-              chmod -R u+w workspace
-              cp -r ${web}/apps/webapp/. workspace/apps/webapp/
-              cd workspace/apps/webapp
-              node ../../node_modules/vite/bin/vite.js build
-              mv dist "$out"
-            '';
+        webapp = pkgs.stdenvNoCC.mkDerivation {
+          name = "flox-webapp";
+          src = web;
+          nativeBuildInputs = [ b2n.hook ];
+          bunDeps = b2n.fetchBunDeps {
+            # Bun links the filtered workspaces from src. Don't copy entire workspace trees into the cache.
+            bunNix =
+              { fetchurl, ... }:
+              pkgs.lib.filterAttrs (_: dep: dep != null) (
+                pkgs.callPackage ./bun.nix {
+                  inherit fetchurl;
+                  copyPathToStore = _: null;
+                }
+              );
+          };
+          dontRunLifecycleScripts = true;
+          bunInstallFlags = [
+            "--offline"
+            "--frozen-lockfile"
+            "--backend=copyfile"
+            "--linker=hoisted"
+          ];
+          VITE_BACKEND_URL = "https://api.flox.danielkumlin.com";
+          buildPhase = ''
+            runHook preBuild
+            (cd apps/webapp && bun --bun run build)
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mv apps/webapp/dist "$out"
+            runHook postInstall
+          '';
+        };
       };
     };
 }
